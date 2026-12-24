@@ -62,7 +62,15 @@ jobs:
             return 1
           }
 
-          rev_args=(--topo-order --reverse "$UPSTREAM_REF")
+          # Checkpoints must be on the first-parent chain so that every
+          # checkpoint is a fast-forward descendant of the previous one,
+          # even when the upstream history contains merge commits.
+          declare -A first_parent=()
+          while IFS= read -r commit; do
+            first_parent["$commit"]=1
+          done < <(git rev-list --first-parent "$UPSTREAM_REF")
+
+          rev_args=(--topo-order --reverse)
           if [ -n "$remote_tip" ]; then
             if ! git merge-base --is-ancestor "$remote_tip" "$UPSTREAM_REF"; then
               echo "::error::Remote $BRANCH ($remote_tip) is not an ancestor of upstream ($UPSTREAM_TIP); refusing to overwrite."
@@ -73,17 +81,19 @@ jobs:
               exit 0
             fi
             echo "Resuming $BRANCH from remote tip $remote_tip..."
-            rev_args+=("^$remote_tip")
+            rev_args+=(--ancestry-path "$remote_tip..$UPSTREAM_REF")
           else
             echo "Target branch is empty; seeding $BRANCH from the first commit..."
+            rev_args+=("$UPSTREAM_REF")
           fi
 
           count=0
           while IFS= read -r commit; do
             count=$((count + 1))
-            if [ $((count % BATCH_SIZE)) -eq 0 ]; then
-              echo "Pushing checkpoint after $count commits: $commit"
+            if [ "$count" -ge "$BATCH_SIZE" ] && [ -n "${first_parent[$commit]:-}" ]; then
+              echo "Pushing checkpoint after $count new commits: $commit"
               push_with_retry "$commit:refs/heads/$BRANCH"
+              count=0
             fi
           done < <(git rev-list "${rev_args[@]}")
 
