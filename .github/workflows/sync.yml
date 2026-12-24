@@ -1,0 +1,45 @@
+name: Sync ACK 7.3 Full History
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 0 * * *'
+
+permissions:
+  contents: write
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Configure Git
+        run: |
+          git config user.name "${{ github.actor }}"
+          git config user.email "${{ github.actor_id }}+${{ github.actor }}@users.noreply.github.com"
+          git config http.postBuffer 524288000
+
+      - name: Fetch & Sync Full History
+        env:
+          BRANCH: android18-7.3-lts
+          UPSTREAM_REPO: https://android.googlesource.com/kernel/common
+        run: |
+          git remote add aosp "$UPSTREAM_REPO"
+          # Fetch the complete upstream history (no shallow/filter) for the ACK branch.
+          git fetch --no-tags aosp "refs/heads/$BRANCH:refs/remotes/aosp/$BRANCH"
+
+          if git ls-remote --exit-code --heads origin "$BRANCH"; then
+            echo "Branch exists, performing incremental push..."
+            git push origin "refs/remotes/aosp/$BRANCH:refs/heads/$BRANCH"
+          else
+            echo "Empty target branch, performing incremental initial push..."
+            git rev-list --reverse "refs/remotes/aosp/$BRANCH" | awk 'NR % 50000 == 0' | while read -r rev; do
+              echo "Pushing commit $rev..."
+              git push origin "$rev:refs/heads/$BRANCH"
+            done
+            git push origin "refs/remotes/aosp/$BRANCH:refs/heads/$BRANCH"
+          fi
