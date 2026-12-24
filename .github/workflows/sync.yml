@@ -8,38 +8,84 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: sync-ack-7.3-lts
+  cancel-in-progress: false
+
 jobs:
   mirror:
     runs-on: ubuntu-latest
+    timeout-minutes: 350
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          fetch-depth: 1
 
       - name: Configure Git
         run: |
-          git config user.name "${{ github.actor }}"
-          git config user.email "${{ github.actor_id }}+${{ github.actor }}@users.noreply.github.com"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git config http.postBuffer 524288000
+          git config http.version HTTP/1.1
 
       - name: Fetch & Sync Full History
         env:
           BRANCH: android18-7.3-lts
           UPSTREAM_REPO: https://android.googlesource.com/kernel/common
+          BATCH_SIZE: 5000
         run: |
-          git remote add aosp "$UPSTREAM_REPO"
+          set -euo pipefail
+
+          git remote add aosp "$UPSTREAM_REPO" 2>/dev/null || true
           # Fetch the complete upstream history (no shallow/filter) for the ACK branch.
           git fetch --no-tags aosp "refs/heads/$BRANCH:refs/remotes/aosp/$BRANCH"
+          UPSTREAM_REF="refs/remotes/aosp/$BRANCH"
+          UPSTREAM_TIP="$(git rev-parse "$UPSTREAM_REF")"
 
-          if git ls-remote --exit-code --heads origin "$BRANCH"; then
-            echo "Branch exists, performing incremental push..."
-            git push origin "refs/remotes/aosp/$BRANCH:refs/heads/$BRANCH"
-          else
-            echo "Empty target branch, performing incremental initial push..."
-            git rev-list --reverse "refs/remotes/aosp/$BRANCH" | awk 'NR % 50000 == 0' | while read -r rev; do
-              echo "Pushing commit $rev..."
-              git push origin "$rev:refs/heads/$BRANCH"
+          remote_tip="$(git ls-remote origin "refs/heads/$BRANCH" | awk '{print $1}')"
+
+          push_with_retry() {
+            local refspec="$1"
+            local attempt=1
+            local max_attempts=6
+            while [ "$attempt" -le "$max_attempts" ]; do
+              echo "Push attempt $attempt/$max_attempts: $refspec"
+              if git push --progress origin "$refspec"; then
+                return 0
+              fi
+              echo "::warning::Push failed (attempt $attempt/$max_attempts): $refspec"
+              sleep $((attempt * 20))
+              attempt=$((attempt + 1))
             done
-            git push origin "refs/remotes/aosp/$BRANCH:refs/heads/$BRANCH"
+            echo "::error::Push failed after $max_attempts attempts: $refspec"
+            return 1
+          }
+
+          rev_args=(--topo-order --reverse "$UPSTREAM_REF")
+          if [ -n "$remote_tip" ]; then
+            if ! git merge-base --is-ancestor "$remote_tip" "$UPSTREAM_REF"; then
+              echo "::error::Remote $BRANCH ($remote_tip) is not an ancestor of upstream ($UPSTREAM_TIP); refusing to overwrite."
+              exit 1
+            fi
+            if [ "$remote_tip" = "$UPSTREAM_TIP" ]; then
+              echo "$BRANCH is already up to date at $UPSTREAM_TIP."
+              exit 0
+            fi
+            echo "Resuming $BRANCH from remote tip $remote_tip..."
+            rev_args+=("^$remote_tip")
+          else
+            echo "Target branch is empty; seeding $BRANCH from the first commit..."
           fi
+
+          count=0
+          while IFS= read -r commit; do
+            count=$((count + 1))
+            if [ $((count % BATCH_SIZE)) -eq 0 ]; then
+              echo "Pushing checkpoint after $count commits: $commit"
+              push_with_retry "$commit:refs/heads/$BRANCH"
+            fi
+          done < <(git rev-list "${rev_args[@]}")
+
+          echo "Pushing final upstream tip $UPSTREAM_TIP..."
+          push_with_retry "$UPSTREAM_REF:refs/heads/$BRANCH"
